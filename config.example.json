@@ -15,6 +15,9 @@
     "minutes": 15,
     "kelvin_start": 2700,
     "kelvin": 6500,
-    "target_brightness": 100
+    "target_brightness": 100,
+    "warm_after": 10,
+    "warm_kelvin": 2700,
+    "warm_minutes": 10
   }
 }

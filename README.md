@@ -108,9 +108,20 @@ control. Installable as a PWA / Add-to-Home-Screen on iOS and Android.
 `POST /wake_up` ramps a whole room from off → target brightness over N
 minutes, optionally warming color temperature (`kelvin_start` → `kelvin`).
 
-- `GET /wake_up` — live progress (`running`, `progress`, `current_brightness`, `stop_reason`)
-- `POST /wake_up` — start/restart; body may override `room`, `minutes`, `brightness`, `kelvin_start`, `kelvin`
+- `GET /wake_up` — live progress (`running`, `phase`, `progress`, `current_brightness`, `kelvin_current`, `stop_reason`)
+- `POST /wake_up` — start/restart; body may override `room`, `minutes`, `brightness`, `kelvin_start`, `kelvin`, and the afterglow keys below
 - `DELETE /wake_up` — cancel
+
+**Afterglow (cold → warm after the ramp):** set `warm_after` (minutes
+to hold at the cold end once the ramp *completes*) and `warm_kelvin`
+(the warm target, drifted to over `warm_minutes`, default 10). With
+`"warm_after": 10, "warm_kelvin": 2700` in the config `wake` block, a
+6500 K sunrise simply *is* 6500 K for ten minutes, then fades to
+2700 K over ten more. Brightness is untouched. The afterglow is off
+unless both keys are set, never runs after a cancelled or auto-cancelled
+ramp, and is guarded by the same off-watch: if you turn the lights off
+during the hold, it skips itself entirely — no color packet can reach
+the lamps to re-ignite them.
 
 **Auto-cancel:** while ramping, the server samples the room's status at
 least once a second and always immediately before each ramp step's

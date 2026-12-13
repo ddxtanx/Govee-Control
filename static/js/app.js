@@ -176,9 +176,9 @@ function devicesKey(){
 function wakeKey(){
   const w = S.wake || {};
   return JSON.stringify([
-    !!w.running, w.room, w.minutes,
+    !!w.running, w.room, w.minutes, w.phase,
     w.running ? Math.round((w.progress || 0) * 20) : null,
-    w.current_brightness,
+    w.current_brightness, w.kelvin_current,
     w.stop_reason, w.error,
   ]);
 }
@@ -226,15 +226,19 @@ function switchHtml(el, ip, checked, big, room){
 function wakeHtml(){
   const w = S.wake || {}, d = (S.api && S.api.wake_defaults) || {};
   const defaults = `${esc(d.room || "bedroom")} · ${d.minutes ?? 15} min` +
-    (d.kelvin_start || d.kelvin ? ` · ${d.kelvin_start ?? d.kelvin}K→${d.kelvin ?? d.kelvin_start}K` : "");
+    (d.kelvin_start || d.kelvin ? ` · ${d.kelvin_start ?? d.kelvin}K→${d.kelvin ?? d.kelvin_start}K` : "") +
+    (d.warm_after && d.warm_kelvin ? ` · warm at +${d.warm_after} min (→${d.warm_kelvin}K)` : "");
   if (w.running){
     const pct = Math.round((w.progress || 0) * 100);
+    const glow = w.phase === "afterglow";
     return `
     <div class="wake">
       <div class="wake-top">
-        <span class="wico">🌅</span>
-        <div class="wt"><b>Sunrise running</b>
-          <p>${esc(w.room || "")} · ${w.current_brightness ?? 0}/${w.target_brightness ?? 100}% · ${pct}%</p></div>
+        <span class="wico">${glow ? "🟠" : "🌅"}</span>
+        <div class="wt"><b>${glow ? "Afterglow" : "Sunrise running"}</b>
+          <p>${esc(w.room || "")} · ${glow
+            ? `cooling ${w.kelvin_current ?? w.kelvin_end ?? "?"}K → ${w.warm_kelvin ?? "?"}K`
+            : `${w.current_brightness ?? 0}/${w.target_brightness ?? 100}%`} · ${pct}%</p></div>
         <button class="btn ghost sm" data-action="wake:cancel">Cancel</button>
       </div>
       <div class="bar"><i style="width:${pct}%"></i></div>

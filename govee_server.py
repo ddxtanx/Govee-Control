@@ -897,6 +897,13 @@ class WakeRamp:
     Checking before every send also prevents real Govee lamps (which often
     power back on when they receive brightness/color commands) from being
     silently re-ignited between status samples.
+
+    After a ramp COMPLETES (not cancelled), an optional "afterglow" phase
+    holds at the cold end-temperature for warm_after minutes, then drifts
+    the color temperature down to warm_kelvin over warm_minutes (brightness
+    untouched). The off-watch guards the afterglow too: lights already off
+    at the hold's end skip it, and an off detected mid-drift ends it
+    without further sends.
     """
 
     # minimum gap between status polls during a ramp (seconds)
@@ -919,6 +926,11 @@ class WakeRamp:
             "kelvin_start": None,
             "kelvin_end": None,
             "stop_reason": None,
+            "phase": None,
+            "kelvin_current": None,
+            "warm_after": None,
+            "warm_kelvin": None,
+            "warm_minutes": None,
         }
 
     @property
@@ -936,7 +948,8 @@ class WakeRamp:
         return s
 
     def start(self, room=None, minutes=None, brightness=100,
-              kelvin_start=None, kelvin_end=None) -> dict:
+              kelvin_start=None, kelvin_end=None,
+              warm_after=None, warm_kelvin=None, warm_minutes=None) -> dict:
         with self._lock:
             # cancel a running ramp, if any
             if self._stop is not None:
@@ -955,6 +968,11 @@ class WakeRamp:
                 "kelvin_start": kelvin_start,
                 "kelvin_end": kelvin_end,
                 "stop_reason": None,
+                "phase": "ramp",
+                "kelvin_current": kelvin_end,
+                "warm_after": warm_after,
+                "warm_kelvin": warm_kelvin,
+                "warm_minutes": warm_minutes,
             })
             self._thread = threading.Thread(
                 target=self._worker, args=(stop,), daemon=True,
@@ -969,6 +987,9 @@ class WakeRamp:
             target = self._state["target_brightness"]
             k0 = self._state["kelvin_start"]
             k1 = self._state["kelvin_end"]
+            wa = self._state.get("warm_after")
+            wk = self._state.get("warm_kelvin")
+            wm = self._state.get("warm_minutes")
 
         devices = self.home.resolve(room_name)
         if not devices:
@@ -1043,8 +1064,65 @@ class WakeRamp:
                     time.sleep(min(0.2, max(0.0, end - time.monotonic())))
             with self._lock:
                 self._state["current_brightness"] = target
+            self._afterglow(devices, stop, k1, wa, wk, wm)
         finally:
             self._finish(stop)
+
+    def _afterglow(self, devices, stop: threading.Event,
+                   k1, warm_after, warm_kelvin, warm_minutes):
+        """
+        After a COMPLETED ramp: hold at the cold end-temperature for
+        warm_after minutes, then drift to warm_kelvin over
+        warm_minutes. Brightness is untouched. The off-watch applies
+        here too: if the lights are off at the hold's end, or get
+        turned off mid-drift, the afterglow stops without sending
+        anything else (color packets can re-ignite real lamps).
+        Manual cancel (stop) aborts instantly. Disabled when
+        warm_after/warm_kelvin are unset or the ramp had no kelvin.
+        """
+        if not warm_after or k1 is None or not warm_kelvin:
+            return
+        log.info("wake afterglow: hold %g min at %s K, then drift "
+                 "%g min to %s K", warm_after, k1, warm_minutes,
+                 warm_kelvin)
+        with self._lock:
+            self._state["phase"] = "afterglow"
+            self._state["kelvin_current"] = k1
+        end = time.monotonic() + warm_after * 60.0
+        while time.monotonic() < end:
+            if stop.is_set():
+                return
+            if self._lights_off(devices):
+                log.info("wake afterglow skipped: lights are off")
+                return
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+        if stop.is_set():
+            return
+        steps = 20
+        interval = max(0.2, (warm_minutes * 60.0) / steps)
+        drift_end = time.monotonic() + warm_minutes * 60.0
+        with self._lock:
+            self._state["started_at"] = time.monotonic()
+            self._state["ends_at"] = drift_end
+            self._state["kelvin_current"] = k1
+        for s in range(1, steps + 1):
+            if stop.is_set():
+                return
+            if self._lights_off(devices):
+                log.info("wake afterglow ended: lights turned off")
+                return
+            kelvin = int(_clamp(round(k1 + (warm_kelvin - k1) * s / steps),
+                                KELVIN_MIN, KELVIN_MAX))
+            for d in devices:
+                d.set_kelvin(kelvin)
+            with self._lock:
+                self._state["kelvin_current"] = kelvin
+            step_end = time.monotonic() + interval
+            while time.monotonic() < step_end:
+                if stop.is_set():
+                    return
+                time.sleep(min(0.5, max(0.0, step_end - time.monotonic())))
+        log.info("wake afterglow finished at %s K", kelvin)
 
     def _lights_off(self, devices) -> bool:
         """
@@ -1424,6 +1502,13 @@ def wake_up_start():
     brightness = int(_clamp(body.get("brightness", d.get("target_brightness", 100)), 0, 100))
     kelvin_start = body.get("kelvin_start", d.get("kelvin_start"))
     kelvin_end = body.get("kelvin", d.get("kelvin"))
+    # afterglow: hold at the cold end for warm_after minutes, then
+    # drift to warm_kelvin over warm_minutes (0/None disables)
+    warm_after = float(body.get("warm_after", d.get("warm_after", 0)))
+    warm_minutes = float(body.get("warm_minutes", d.get("warm_minutes", 10)))
+    warm_kelvin = body.get("warm_kelvin", d.get("warm_kelvin"))
+    if warm_kelvin is not None:
+        warm_kelvin = int(_clamp(int(warm_kelvin), KELVIN_MIN, KELVIN_MAX))
     # normalize: exactly one given -> constant that temperature;
     # both given -> ramp between them; none -> leave color alone
     if kelvin_start is None and kelvin_end is not None:
@@ -1433,6 +1518,8 @@ def wake_up_start():
     return jsonify(ramp.start(
         room=room, minutes=minutes, brightness=brightness,
         kelvin_start=kelvin_start, kelvin_end=kelvin_end,
+        warm_after=warm_after, warm_kelvin=warm_kelvin,
+        warm_minutes=warm_minutes,
     )), 202
 
 
